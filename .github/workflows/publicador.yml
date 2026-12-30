@@ -2,34 +2,55 @@ name: Noxaluna Bot - Publicador RSS
 
 on:
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Simular sin enviar ni guardar"
+        type: boolean
+        default: true
+        required: true
+
+concurrency:
+  group: noxaluna-main
+  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: write
 
 jobs:
   publicador:
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Instalar dependencias
         run: pip install feedparser requests
       - name: Publicar reseñas nuevas
+        id: proceso
         working-directory: publicador
         env:
+          DRY_RUN: ${{ inputs.dry_run }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           FEEDS_JSON: ${{ secrets.FEEDS_JSON }}
           SEMILLA_SIN_ENVIAR: ${{ vars.SEMILLA_SIN_ENVIAR || 'false' }}
-        run: python bot.py
-      - name: Guardar historial, log y rotación
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add publicador/historial.json publicador/log_envios.json publicador/rotacion_imagenes.json publicador/logs/ || true
-          if ! git diff --cached --quiet; then
-            git commit -m "Actualizar historial del publicador"
-            git pull --rebase origin main || true
-            git push
+          status=0
+          python bot.py || status=$?
+          if [[ "$status" == 20 ]]; then
+            echo "partial=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
           fi
+      - name: Guardar cambios verificados
+        if: ${{ !inputs.dry_run }}
+        run: bash .github/guardar.sh publicador
+      - name: Informar fallos parciales
+        if: steps.proceso.outputs.partial == 'true'
+        run: exit 1
