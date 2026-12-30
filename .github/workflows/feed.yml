@@ -1,0 +1,35 @@
+name: Noxaluna Bot - Feed Mentor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar dependencias
+        run: python -m pip install --upgrade pip && pip install beautifulsoup4
+      - name: Generar feeds RSS
+        working-directory: feed
+        env:
+          CURATOR_IDS: ${{ secrets.CURATOR_IDS }}
+        run: python generate_rss.py
+      - name: Guardar feeds e historial
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add feed/feed_*.xml feed/history_*.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Actualizar feeds del Mentor"
+            git pull --rebase origin main
+            git push
+          else
+            echo "Sin cambios en los feeds."
+          fi

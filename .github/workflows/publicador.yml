@@ -1,0 +1,35 @@
+name: Noxaluna Bot - Publicador RSS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publicador:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar dependencias
+        run: pip install feedparser requests
+      - name: Publicar reseñas nuevas
+        working-directory: publicador
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          FEEDS_JSON: ${{ secrets.FEEDS_JSON }}
+          SEMILLA_SIN_ENVIAR: ${{ vars.SEMILLA_SIN_ENVIAR || 'false' }}
+        run: python bot.py
+      - name: Guardar historial, log y rotación
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add publicador/historial.json publicador/log_envios.json publicador/rotacion_imagenes.json publicador/logs/ || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Actualizar historial del publicador"
+            git pull --rebase origin main || true
+            git push
+          fi
