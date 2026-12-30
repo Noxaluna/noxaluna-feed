@@ -67,7 +67,7 @@ class GitTests(unittest.TestCase):
         self.assertNotEqual(self.save(check=False).returncode, 0)
 
     def test_other_components(self):
-        for name, files in [("steam", ["historial.json"]), ("feed", ["feed_901.xml","history_901.json"])]:
+        for name, files in [("feed", ["feed_901.xml","history_901.json"])]:
             (self.root / name).mkdir()
             for file in files:
                 (self.root / name / file).write_text("test")

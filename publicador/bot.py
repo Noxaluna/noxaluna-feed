@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import noxaluna_io as nio
 from noxaluna_runtime import HistorialInvalido, monitored, required, warning
 
 import json
@@ -11,6 +12,7 @@ import re
 import time
 import unicodedata
 import urllib.parse
+import io
 import feedparser
 import requests
 
@@ -44,25 +46,10 @@ HEADERS_WEB = {
 
 
 def cargar_lista_json(ruta):
-    if os.path.exists(ruta):
-        try:
-            with open(ruta, "r", encoding="utf-8") as f:
-                contenido = f.read().strip()
-                if not contenido:
-                    return []
-                datos = json.loads(contenido)
-                return datos if isinstance(datos, list) else []
-        except Exception as e:
-            raise HistorialInvalido() from e
-    return []
-
-
-def guardar_lista_json(ruta, datos):
-    carpeta = os.path.dirname(ruta)
-    if carpeta:
-        os.makedirs(carpeta, exist_ok=True)
-    with open(ruta, "w", encoding="utf-8") as f:
-        json.dump(datos, f, indent=2, ensure_ascii=False)
+    data = nio.load(ruta, list)
+    if not all(isinstance(x, dict) for x in data):
+        raise HistorialInvalido()
+    return data
 
 
 def cargar_historial_agrupado(ruta):
@@ -80,18 +67,6 @@ def cargar_historial_agrupado(ruta):
         ):
             raise HistorialInvalido()
     return {k: [str(x) for x in v] for k, v in datos.items()}
-
-
-def guardar_historial_agrupado(ruta, historial_dict, max_por_feed=600):
-    carpeta = os.path.dirname(ruta)
-    if carpeta:
-        os.makedirs(carpeta, exist_ok=True)
-    recortado = {}
-    for nombre_feed, lista in historial_dict.items():
-        if isinstance(lista, list):
-            recortado[nombre_feed] = lista[-max_por_feed:]
-    with open(ruta, "w", encoding="utf-8") as f:
-        json.dump(recortado, f, indent=2, ensure_ascii=False)
 
 
 def slug_feed(nombre_feed):
@@ -179,25 +154,6 @@ def ya_registrado(claves_entrada, historial_set):
     return any(c in historial_set for c in claves_entrada)
 
 
-def cargar_dict_json(ruta):
-    if os.path.exists(ruta):
-        try:
-            with open(ruta, "r", encoding="utf-8") as f:
-                contenido = f.read().strip()
-                if not contenido:
-                    return {}
-                datos = json.loads(contenido)
-                return datos if isinstance(datos, dict) else {}
-        except Exception:
-            return {}
-    return {}
-
-
-def guardar_dict_json(ruta, datos):
-    with open(ruta, "w", encoding="utf-8") as f:
-        json.dump(datos, f, indent=2, ensure_ascii=False)
-
-
 def parsear_color(valor_color, defecto=7225568):
     if isinstance(valor_color, int):
         return valor_color
@@ -248,7 +204,13 @@ def _es_url_resena_valida(url):
     low = u.lower()
     if any(b in low for b in DOMINIOS_RESENA_BLOQUEADOS):
         return False
-    return any(p in low for p in DOMINIOS_RESENA_PERMITIDOS)
+    parts = urllib.parse.urlsplit(u)
+    host = parts.hostname or ""
+    for rule in DOMINIOS_RESENA_PERMITIDOS:
+        domain, _, path = rule.partition("/")
+        if (host == domain or host.endswith("." + domain)) and parts.path.startswith("/" + path):
+            return True
+    return False
 
 
 def extraer_enlace_resena(entry, texto_html, enlace_juego=""):
@@ -449,6 +411,27 @@ def obtener_fecha_texto(entry):
     return datetime.now(timezone.utc).strftime("%d/%m/%Y %H:%M UTC")
 
 
+def web(method, url, **kwargs):
+    nio.available(url)
+    for attempt in (1, 2):
+        try:
+            resp = requests.request(method, url, **kwargs)
+        except (requests.Timeout, requests.ConnectionError):
+            if attempt == 2:
+                raise
+            time.sleep(2)
+            continue
+        if resp.status_code not in (429, 500, 502, 503, 504):
+            return resp
+        resp.close()
+        wait = nio.delay(resp.headers.get("Retry-After"), attempt)
+        if wait > 10 or attempt == 2:
+            if resp.status_code == 429:
+                nio.pause_host(url, wait)
+            resp.raise_for_status()
+        time.sleep(wait)
+
+
 def url_imagen_accesible(url):
     if not url or not isinstance(url, str):
         return False
@@ -457,7 +440,7 @@ def url_imagen_accesible(url):
         return False
     started = time.monotonic()
     try:
-        resp = requests.head(
+        resp = web("HEAD", 
             url, headers=HEADERS_WEB, timeout=6, allow_redirects=True
         )
         if resp.status_code == 200:
@@ -465,7 +448,7 @@ def url_imagen_accesible(url):
             if "image" in ctype or not ctype:
                 return True
         if resp.status_code in (403, 405):
-            rget = requests.get(
+            rget = web("GET", 
                 url,
                 headers=HEADERS_WEB,
                 timeout=8,
@@ -544,7 +527,7 @@ def buscar_imagen_en_steam(consulta_juego):
             f"https://store.steampowered.com/api/storesearch/"
             f"?term={q}&l=spanish&cc=US"
         )
-        resp = requests.get(url, headers=HEADERS_WEB, timeout=8)
+        resp = web("GET", url, headers=HEADERS_WEB, timeout=8)
         if not resp.ok:
             return None
         data = resp.json()
@@ -571,7 +554,7 @@ def buscar_og_image_en_url(url_objetivo):
         return None
     started = time.monotonic()
     try:
-        resp = requests.get(
+        resp = web("GET", 
             url_objetivo,
             headers=HEADERS_WEB,
             timeout=8,
@@ -738,6 +721,28 @@ def obtener_imagen(
     return img_defecto or None
 
 
+def leer_rss(url):
+    def parse(data):
+        parsed = feedparser.parse(io.BytesIO(data), response_headers={"content-location": url.split("?")[0], "content-type": "application/xml"})
+        if parsed.bozo or not parsed.version or not parsed.entries:
+            raise ValueError()
+        return parsed.entries
+    return nio.read(url, HEADERS_WEB, decode=parse, op="rss")
+
+
+def snapshot(entry):
+    fields = ("id", "link", "title", "summary", "description", "content", "comments",
+              "media_content", "media_thumbnail", "links", "author", "authors",
+              "dc_creator", "published_parsed", "updated_parsed")
+    return {k: entry[k] for k in fields if k in entry}
+
+
+def claves(e):
+    text = " ".join([e.get("summary", ""), e.get("description", ""),
+                     " ".join(c.get("value", "") for c in e.get("content", []))])
+    return obtener_clave_principal(e, text), obtener_claves_equivalentes(e, text)
+
+
 @monitored
 def main(run):
     bot_token = None if run.dry else required("DISCORD_BOT_TOKEN")
@@ -749,21 +754,20 @@ def main(run):
     )
 
     run.step("publicador", "historial")
+    if not run.dry and not solo_semilla and not Path(HISTORIAL_FILE).exists() and os.getenv("INIT_HISTORY") != "true":
+        raise HistorialInvalido()
+    delivery = nio.Delivery(run, "publicador", bot_token)
+    queue_file = "cola_rss.json"
+    queue = nio.load(queue_file, dict)
+    if any(not isinstance(v, list) or any(not isinstance(e, dict) for e in v) for v in queue.values()):
+        raise HistorialInvalido()
     historial_por_feed = cargar_historial_agrupado(HISTORIAL_FILE)
     historial_previo_global = historial_por_feed.get("Historial previo", [])
     log_envios = cargar_lista_json(LOG_FILE)
-    logs_por_feed = {}
-    feeds_con_log_nuevo = set()
-    rotacion_state = cargar_dict_json(ROTACION_FILE)
-
-    cambios_historial = False
-    cambios_log = False
-    cambios_rotacion = [False]
-
-    headers = {
-        "Authorization": f"Bot {bot_token}",
-        "Content-Type": "application/json",
-    }
+    rotacion_state = nio.load(ROTACION_FILE, dict)
+    if any(type(v) is not int or v < 0 for v in rotacion_state.values()):
+        raise HistorialInvalido()
+    used = set()
 
     for index, feed_cfg in enumerate(feeds, 1):
         scope = f"feed-{index}"
@@ -783,56 +787,46 @@ def main(run):
                 lista_historial_feed, historial_previo_global
             )
 
+            if not nombre_feed_actual or nombre_feed_actual in used:
+                raise ValueError()
+            used.add(nombre_feed_actual)
+            dest = str(feed_cfg["channel_id"])
+            ruta_individual = ruta_log_feed(nombre_feed_actual)
+            log_local = cargar_lista_json(ruta_individual)
             run.step(scope, "leer_rss")
-            parsed = feedparser.parse(feed_cfg["rss_url"])
-            status = getattr(parsed, "status", None)
-            if isinstance(status, int) and status >= 400:
-                run.errors += 1
-                run.log(http=status, result="error_http")
-                continue
-            if getattr(parsed, "bozo", False):
-                run.log(getattr(parsed, "bozo_exception", None) or ValueError(), http=status)
-                if not parsed.entries:
+            entries = leer_rss(feed_cfg["rss_url"])
+            pending = []
+            for raw in queue.get(nombre_feed_actual, []) + [snapshot(e) for e in reversed(entries)]:
+                e = feedparser.FeedParserDict(raw)
+                key, equivalents = claves(e)
+                if not key:
                     run.errors += 1
+                    run.log(result="sin_clave")
                     continue
-            if not parsed.entries:
-                run.log(result="vacio", http=status)
-                continue
-
-            entradas_nuevas = []
-            for e in reversed(parsed.entries[:8]):
-                bloque_previo = " ".join([
-                    e.get("summary", ""),
-                    e.get("description", ""),
-                    " ".join(c.get("value", "") for c in e.get("content", [])),
-                ])
-                claves_eq = obtener_claves_equivalentes(e, bloque_previo)
-                clave_principal = obtener_clave_principal(e, bloque_previo)
-                if clave_principal and not ya_registrado(
-                    claves_eq, historial_set_feed
-                ):
-                    entradas_nuevas.append((e, clave_principal, claves_eq))
-                    for c in claves_eq:
-                        historial_set_feed.add(c)
-
-            if not entradas_nuevas:
-                run.log(result="sin_novedades")
-                continue
-
-            for entry, clave_principal, claves_eq in entradas_nuevas:
-                uid = entry.get("id") or entry.get("link") or clave_principal
-
-                run.step(scope, "preparar")
-                if solo_semilla and not run.dry:
-                    if clave_principal not in lista_historial_feed:
-                        lista_historial_feed.append(clave_principal)
-                    for c in claves_eq:
-                        historial_set_feed.add(c)
-                    cambios_historial = True
+                if not ya_registrado(equivalents, historial_set_feed):
+                    pending.append(raw)
+                    historial_set_feed.update(equivalents)
+            queue[nombre_feed_actual] = pending
+            if solo_semilla and not run.dry:
+                for raw in pending:
+                    lista_historial_feed.append(claves(feedparser.FeedParserDict(raw))[0])
                     run.seed += 1
-                    run.log(result="semilla")
-                    continue
-
+                pending.clear()
+                nio.save(HISTORIAL_FILE, historial_por_feed)
+                nio.save(queue_file, queue)
+                continue
+            if not run.dry:
+                nio.save(queue_file, queue)
+            count = 0
+            for raw in pending.copy():
+                if count >= 5 or delivery.stop or dest in delivery.blocked:
+                    break
+                run.step(scope, "preparar")
+                entry = feedparser.FeedParserDict(raw)
+                clave_principal, _ = claves(entry)
+                uid = entry.get("id") or entry.get("link") or clave_principal
+                trial = rotacion_state.copy()
+                cambios_rotacion = [False]
                 bloque_raw = " ".join([
                     entry.get("summary", ""),
                     entry.get("description", ""),
@@ -856,7 +850,7 @@ def main(run):
                     entry,
                     enlace,
                     feed_cfg,
-                    rotacion_state,
+                    trial,
                     cambios_rotacion,
                     titulo_limpio=titulo,
                     resumen_limpio=resumen,
@@ -891,67 +885,30 @@ def main(run):
                     embed["image"] = {"url": imagen}
 
                 payload = {
-                    "content": feed_cfg.get("mencion", ""),
+                    "content": feed_cfg.get("mencion", "") if count == 0 else "",
                     "embeds": [embed],
                 }
 
-                run.step(scope, "discord")
-                if run.dry:
-                    run.preview += 1
-                    run.log(result="simulado")
-                    continue
-                time.sleep(2)
-                url_api = (
-                    f"https://discord.com/api/v10/channels/"
-                    f"{feed_cfg['channel_id']}/messages"
-                )
-                resp = requests.post(
-                    url_api, headers=headers, json=payload, timeout=15
-                )
-                if resp.status_code in (200, 204):
-                    if clave_principal not in lista_historial_feed:
-                        lista_historial_feed.append(clave_principal)
-                    for c in claves_eq:
-                        historial_set_feed.add(c)
-                    cambios_historial = True
+                def registrar(message_id):
+                    lista_historial_feed.append(clave_principal)
+                    nio.save(HISTORIAL_FILE, historial_por_feed)
+                    pending.remove(raw)
+                    nio.save(queue_file, queue)
+                    registro = {"fecha_envio_utc": datetime.now(timezone.utc).isoformat(),
+                                "feed": nombre_feed_actual, "channel_id": dest, "titulo": titulo,
+                                "enlace": enlace, "uid": uid, "message_id": message_id}
+                    log_envios.append(registro)
+                    log_local.append(registro)
+                    nio.save(LOG_FILE, log_envios[-2000:])
+                    nio.save(ruta_individual, log_local[-1000:])
+                    if cambios_rotacion[0]:
+                        rotacion_state.update(trial)
+                        nio.save(ROTACION_FILE, rotacion_state)
 
-                    registro_envio = {
-                        "fecha_envio_utc": datetime.now(timezone.utc).isoformat(),
-                        "feed": nombre_feed_actual,
-                        "channel_id": str(feed_cfg.get("channel_id", "")),
-                        "titulo": titulo,
-                        "enlace": enlace,
-                        "uid": uid,
-                    }
-                    log_envios.append(registro_envio)
-                    cambios_log = True
-
-                    ruta_individual = ruta_log_feed(nombre_feed_actual)
-                    if ruta_individual not in logs_por_feed:
-                        logs_por_feed[ruta_individual] = cargar_lista_json(
-                            ruta_individual
-                        )
-                    logs_por_feed[ruta_individual].append(registro_envio)
-                    feeds_con_log_nuevo.add(ruta_individual)
-                    run.sent += 1
-                    run.log(http=resp.status_code)
-                else:
-                    run.errors += 1
-                    run.log(http=resp.status_code, result="error_http")
-
-    if run.dry:
-        return
-    run.step("publicador", "guardar")
-    if cambios_historial:
-        guardar_historial_agrupado(HISTORIAL_FILE, historial_por_feed)
-    if cambios_log:
-        guardar_lista_json(LOG_FILE, log_envios[-2000:])
-    for ruta_individual in feeds_con_log_nuevo:
-        guardar_lista_json(
-            ruta_individual, logs_por_feed[ruta_individual][-1000:]
-        )
-    if cambios_rotacion[0]:
-        guardar_dict_json(ROTACION_FILE, rotacion_state)
+                if delivery.send(dest, f"{nombre_feed_actual}::{clave_principal}", payload, registrar):
+                    count += 1
+                    if run.dry:
+                        rotacion_state.update(trial)
 
 
 if __name__ == "__main__":

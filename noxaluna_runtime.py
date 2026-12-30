@@ -36,6 +36,7 @@ class Run:
     def __init__(self):
         self.start = time.monotonic()
         self.warnings = self.errors = self.sent = self.preview = self.seed = self.generated = 0
+        self.cooldowns = {}
         self.block_commit = False
         self.dry = False
         self.scope = "inicio"
@@ -81,7 +82,7 @@ def monitored(fn):
         run = Run()
         marker = _active.set(run)
         try:
-            mode = os.getenv("DRY_RUN", "false").strip().lower()
+            mode = os.getenv("DRY_RUN", "true").strip().lower()
             if mode not in ("true", "false"):
                 print("DRY_RUN debe ser true o false")
                 raise ConfiguracionInvalida()

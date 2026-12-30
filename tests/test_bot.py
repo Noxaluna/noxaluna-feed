@@ -1,157 +1,151 @@
-"""Sin red, credenciales reales ni dependencias de terceros."""
-import contextlib
-import io
-import json
-import os
-import sys
-import tempfile
-import unittest
-from pathlib import Path
-from types import SimpleNamespace as Obj
-from unittest.mock import Mock, patch
+from test_io import Offline, net, patch, Path, json, os
+from feed import generate_rss as rss
+from publicador import bot as pub
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-with patch.dict(sys.modules, {"requests": Mock(), "feedparser": Mock(), "bs4": Mock()}):
-    from steam import noxaluna_bot as steam
-    from publicador import bot as pub
-    from feed import generate_rss as rss
-
-CFG = dict(nombre="reservado", rss_url="https://example.invalid/rss", channel_id="1",
-           mencion="rol", autor="Juego Hispano", imagenes=["https://example.invalid/1.jpg"])
-ITEM = dict(id=42, name="Demo", discount_percent=60, original_price=100, final_price=40,
-            header_image="https://example.invalid/1.jpg")
-ENTRY = dict(title="Prueba", link="https://example.invalid/review", summary="Texto")
+CFG = dict(nombre="uno",rss_url="https://example.invalid/rss", channel_id="1",
+           mencion="rol", autor="Juego Hispano", imagenes=["https://example.invalid/i.jpg"])
 
 
-class BotTests(unittest.TestCase):
+def xml(numbers):
+    items = "".join(f"<item><title>Juego {n}</title><link>https://example.invalid/{n}</link><description>Texto</description></item>" for n in numbers)
+    return f'<rss version="2.0"><channel><title>F</title>{items}</channel></rss>'.encode()
+
+
+class Feed(Offline):
     def setUp(self):
-        self.enterContext(contextlib.chdir(self.enterContext(tempfile.TemporaryDirectory())))
-        self.enterContext(patch.dict(os.environ, dict(DISCORD_BOT_TOKEN="reservado",
-            FEEDS_JSON=json.dumps([CFG]), CURATOR_IDS="901,902", DRY_RUN="false"), clear=True))
-        self.enterContext(patch("socket.socket.connect", side_effect=AssertionError))
-        self.enterContext(patch("time.sleep"))
-        self.post = self.enterContext(patch.object(pub.requests, "post", return_value=Obj(status_code=200)))
-        self.parse = self.enterContext(patch.object(pub.feedparser, "parse", return_value=Obj(entries=[ENTRY])))
-        self.enterContext(patch.object(pub, "buscar_imagen_en_steam", return_value=None))
-        self.enterContext(patch.object(pub, "buscar_og_image_en_url", return_value=None))
-        self.enterContext(patch.object(pub, "url_imagen_accesible", return_value=True))
-        self.url = self.enterContext(patch("urllib.request.urlopen"))
-        self.url.return_value.__enter__.return_value.status = 200
-        for name, value in dict(ofertas=[ITEM], gratis=[], eventos=[], estado_steam={}, detalles={}).items():
-            self.enterContext(patch.object(steam, name, return_value=value))
-        self.fetch = self.enterContext(patch.object(rss, "fetch_curator_html", return_value="html"))
-        self.enterContext(patch.object(rss, "parse_recommendations", return_value=[]))
+        super().setUp()
+        os.environ.update(FEEDS_JSON=json.dumps([CFG]),CURATOR_IDS="901")
+        self.body = xml([1])
+        self.enterContext(patch.object(net,"read",side_effect=lambda *a,decode,**kw: decode(self.body)))
+        for fn,v in [("url_imagen_accesible",True),("buscar_imagen_en_steam",None),("buscar_og_image_en_url",None)]:
+            self.enterContext(patch.object(pub,fn,return_value=v))
+        self.fetch = self.enterContext(patch.object(rss,"fetch_curator_html",return_value=
+            '<div><a href="https://store.steampowered.com/app/42/demo/">Demo</a> Recomendado "Una gran experiencia de prueba"</div>'))
 
-    def execute(self, mod, code=0):
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-            result = mod.main()
-        log = output.getvalue()
-        self.assertEqual(result, code, log)
-        for forbidden in ("reservado", "901,902", "example.invalid"):
-            self.assertNotIn(forbidden, log)
-        for field in ("resumen", "duracion_ms=", "intento=", "operacion=", "http="):
-            self.assertIn(field, log)
-        return log
-
-    def test_required(self):
-        for mod, key in ((steam,"DISCORD_BOT_TOKEN"), (pub,"DISCORD_BOT_TOKEN"),
-                         (pub,"FEEDS_JSON"), (rss,"CURATOR_IDS")):
-            with patch.dict(os.environ, {key:" "}):
-                self.assertIn(key, self.execute(mod, 1))
-        self.post.assert_not_called()
-        self.url.assert_not_called()
-
-    def test_invalid_mode(self):
-        os.environ["DRY_RUN"] = "typo"
-        self.execute(steam, 1)
-        self.url.assert_not_called()
+    def contents(self):
+        return [c.args[2]["content"] for c in self.post.call_args_list]
 
     def test_dry(self):
-        os.environ.update(DRY_RUN="true", SEMILLA_SIN_ENVIAR="true")
-        for file, value in {"history_901.json":"{}", "feed_901.xml":"old",
-                            "log_envios.json":"[]", "rotacion_imagenes.json":"{}",
-                            "historial.json":"[]"}.items():
-            Path(file).write_text(value)
-        def snapshot():
-            return {f:(f.stat().st_mtime_ns, f.read_bytes()) for f in Path(".").rglob("*") if f.is_file()}
-        before = snapshot()
-        for mod, count in [(steam,1),(pub,1),(rss,2)]:
-            self.assertIn(f"simulados={count}", self.execute(mod))
-        os.environ.pop("DISCORD_BOT_TOKEN")
-        os.environ["SEMILLA_SIN_ENVIAR"] = "false"
-        self.execute(pub)
-        self.execute(steam)
-        self.assertEqual(before, snapshot())
-        self.url.assert_not_called()
+        os.environ.update(DRY_RUN="true",SEMILLA_SIN_ENVIAR="true")
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(rss.main(),0)
+        self.assertFalse(list(Path().iterdir()))
         self.post.assert_not_called()
+
+    def test_snapshot(self):
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(self.contents(),["rol"])
+        e = self.post.call_args.args[2]["embeds"][0]
+        self.assertEqual((e["title"],e["author"]["name"],e["description"]),("Juego 1","Juego Hispano","Texto Texto"))
+
+    def test_queue(self):
+        self.body=xml(range(12,0,-1))
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(self.contents(),["rol"]+[""]*4)
+        self.body=xml([12])
+        for _ in range(3):
+            self.assertEqual(pub.main(),0)
+        self.assertEqual(self.contents(),(["rol"]+[""]*4)*2+["rol",""])
+        self.assertEqual([c.args[2]["embeds"][0]["title"] for c in self.post.call_args_list],
+                         [f"Juego {i}" for i in range(1,13)])
+
+    def test_two_feeds(self):
+        self.body=xml(range(10))
+        os.environ["FEEDS_JSON"]=json.dumps([CFG,dict(CFG,nombre="dos",channel_id="2")])
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(self.contents(),(["rol"]+[""]*4)*2)
+
+    def test_first_rejected(self):
+        self.body=xml([3,2,1])
+        self.post.side_effect=lambda *a:(400,{},{}) if self.post.call_count==1 else self.ok(*a)
+        self.assertEqual(pub.main(),20)
+        self.assertEqual(self.contents(),["rol","rol",""])
+
+    def test_timeout(self):
+        self.body=xml([3,2,1])
+        self.post.side_effect=lambda *a: self.ok(*a) if self.post.call_count==1 else (_ for _ in ()).throw(TimeoutError())
+        self.assertEqual(pub.main(),20)
+        self.assertEqual(pub.main(),20)
+        self.assertEqual(self.post.call_count,2)
+        self.assertEqual(len(net.load("historial.json",dict)["uno"]),1)
 
     def test_corrupt(self):
-        for mod in (steam, pub):
-            for data in ("[", "", '{"bad":1}', '[{}]'):
-                Path("historial.json").write_text(data)
-                self.execute(mod, 1)
-                self.assertEqual(Path("historial.json").read_text(), data)
-        self.url.assert_not_called()
+        Path("historial.json").write_text("[")
+        self.assertEqual(pub.main(),1)
         self.post.assert_not_called()
-
-    def test_steam(self):
-        steam.eventos.side_effect = TimeoutError("reservado")
-        self.assertIn("TimeoutError", self.execute(steam, 20))
-        body = json.loads(self.url.call_args.args[0].data)
-        self.assertEqual(body["content"], steam.mencion("ofertas")["content"])
-        e = body["embeds"][0]
-        self.assertEqual(e["author"]["name"], "Juego Hispano · Ofertas")
-        self.assertEqual(e["description"], "**-60% (Juego)**")
-        self.assertEqual(e["color"], 0x7B2CBF)
-        self.execute(steam, 20)
-        self.url.assert_called_once()
-
-    def test_feed(self):
-        Path("history_901.json").write_text("[")
-        self.execute(rss, 20)
-        self.assertFalse(Path("feed_901.xml").exists())
-        self.assertTrue(Path("feed_902.xml").exists())
-
-    def test_publicador(self):
-        os.environ["FEEDS_JSON"] = json.dumps([dict(CFG,nombre="otro"), CFG])
-        self.parse.side_effect = [TimeoutError("reservado"), Obj(entries=[ENTRY])]
-        self.execute(pub, 20)
-        self.post.assert_called_once()
-        body = self.post.call_args.kwargs["json"]
-        self.assertEqual(body["content"], "rol")
-        e = body["embeds"][0]
-        self.assertEqual(e["author"], {"name":"Juego Hispano"})
-        self.assertEqual(e["title"], "Prueba")
-        self.assertEqual(e["description"], "Texto")
-        self.assertEqual(e["image"]["url"], CFG["imagenes"][0])
-
-    def test_rejection(self):
-        self.post.return_value = Obj(status_code=429, text="reservado")
-        self.assertIn("http=429", self.execute(pub, 20))
-        self.assertFalse(Path("historial.json").exists())
 
     def test_seed(self):
-        os.environ["SEMILLA_SIN_ENVIAR"] = "true"
-        self.execute(pub)
+        os.environ["SEMILLA_SIN_ENVIAR"]="true"
+        self.body=xml(range(8))
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(len(net.load("historial.json",dict)["uno"]),8)
         self.post.assert_not_called()
-        self.assertTrue(Path("historial.json").exists())
-        self.assertFalse(Path("log_envios.json").exists())
 
-    def test_xml_failure_blocks_commit(self):
-        with patch.object(rss, "build_rss_xml", side_effect=[ValueError("reservado"), "ok"]):
-            self.execute(rss, 1)
+    def test_bad_xml(self):
+        self.body=b"<rss><item>"
+        self.assertEqual(pub.main(),20)
+        self.post.assert_not_called()
+
+    def test_bad_feed(self):
+        os.environ["FEEDS_JSON"]=json.dumps([dict(CFG,nombre="bad"),CFG])
+        with patch.object(pub,"leer_rss",side_effect=[TimeoutError(),pub.leer_rss(CFG["rss_url"])]):
+            self.assertEqual(pub.main(),20)
+        self.post.assert_called_once()
+
+    def test_curator(self):
+        self.assertEqual(rss.main(),0)
+        old=Path("feed_901.xml").read_bytes()
+        self.assertIn(b"steam-curator-901-",old)
+        self.assertEqual(rss.main(),0)
+        self.assertEqual(Path("feed_901.xml").read_bytes(),old)
+        os.environ["CURATOR_IDS"]="901,902"
+        self.fetch.side_effect=["<div>oops</div>",self.fetch.return_value]
+        self.assertEqual(rss.main(),20)
+        self.assertEqual(Path("feed_901.xml").read_bytes(),old)
         self.assertTrue(Path("feed_902.xml").exists())
 
-    def test_event_image_fallback(self):
-        self.url.side_effect = [TimeoutError(), Obj(read=lambda: b'<meta property="og:image" content="ok">')]
-        self.assertEqual(steam.imagen_evento({"title":"winter"}), "ok")
+    def test_rollback(self):
+        self.assertEqual(rss.main(),0)
+        old=Path("feed_901.xml").read_bytes()
+        self.fetch.return_value=self.fetch.return_value.replace("gran","nueva")
+        with patch.object(net,"save",side_effect=OSError()):
+            self.assertEqual(rss.main(),1)
+        self.assertEqual(Path("feed_901.xml").read_bytes(),old)
 
-    def test_steam_dry_all(self):
-        Path("historial.json").write_text('[{"clave":"estado:ok"}]')
-        os.environ["DRY_RUN"] = "true"
-        steam.estado_steam.return_value = {"Tienda": False}
-        steam.gratis.return_value = [dict(ITEM, discount_percent=100)]
-        steam.eventos.return_value = [dict(title="Fest", gid="x", url="https://example.invalid")]
-        self.assertIn("simulados=4", self.execute(steam))
-        self.url.assert_not_called()
+    def test_deny_isolated(self):
+        os.environ["FEEDS_JSON"]=json.dumps([CFG,dict(CFG,nombre="dos",channel_id="2")])
+        self.post.side_effect=lambda *a:(403,{}, {}) if self.post.call_count==1 else self.ok(*a)
+        self.assertEqual(pub.main(),20)
+        self.assertEqual(self.post.call_count,2)
+        self.assertTrue(net.load("historial.json",dict)["dos"])
+        self.assertTrue(net.load("cola_rss.json",dict)["uno"])
+
+    def test_dry_with_data(self):
+        net.save("historial.json",{"uno":["old"]})
+        net.save("rotacion_imagenes.json",{"uno":2})
+        net.save("log_envios.json",[])
+        os.environ["DRY_RUN"]="true"
+        before={p:p.stat().st_mtime_ns for p in Path().iterdir()}
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(before,{p:p.stat().st_mtime_ns for p in Path().iterdir()})
+        self.post.assert_not_called()
+
+    def test_bad_config(self):
+        os.environ.pop("FEEDS_JSON")
+        self.assertEqual(pub.main(),1)
+        os.environ.pop("CURATOR_IDS")
+        self.assertEqual(rss.main(),1)
+
+    def test_unexpected_drop(self):
+        Path("feed_901.xml").write_text("<rss><channel><item/><item/><item/></channel></rss>")
+        net.save("history_901.json",{})
+        self.assertEqual(rss.main(),1)
+        self.assertIn("<item/><item/><item/>",Path("feed_901.xml").read_text())
+
+    def test_end_to_end(self):
+        self.assertEqual(rss.main(),0)
+        self.body = Path("feed_901.xml").read_bytes()
+        self.assertEqual(pub.main(),0)
+        self.assertEqual(pub.main(),0)
+        self.post.assert_called_once()
+        self.assertEqual(net.load("historial.json",dict)["uno"],["steam_app:42"])

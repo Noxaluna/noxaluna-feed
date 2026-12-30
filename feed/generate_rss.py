@@ -1,8 +1,10 @@
+import xml.etree.ElementTree as ET
 import email.utils
 import hashlib
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import noxaluna_io as nio
 from noxaluna_runtime import HistorialInvalido, monitored, required
 
 import json
@@ -32,28 +34,12 @@ def fetch_curator_html(curator_id: str, count: int = 30, run=None) -> str:
             "Accept-Language": "es-419,es;q=0.9,en;q=0.8",
         },
     )
-    last_error: Exception | None = None
-    for attempt, delay in enumerate((0, 2, 5), start=1):
-        if delay:
-            time.sleep(delay)
-        started = time.monotonic()
-        try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
-            html_fragment = payload.get("results_html", "")
-            if not html_fragment:
-                raise ValueError("Steam devolvió results_html vacío")
-            return html_fragment
-        except urllib.error.HTTPError as exc:
-            last_error = exc
-            if exc.code != 429 and exc.code < 500:
-                raise
-        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-            # ValueError cubre JSON inválido y results_html vacío.
-            last_error = exc
-        if run:
-            run.log(last_error, attempt=attempt, since=started)
-    raise last_error
+    def parse(data):
+        html = json.loads(data)["results_html"]
+        if not isinstance(html, str) or not html.strip():
+            raise ValueError()
+        return html
+    return nio.read(url, dict(req.header_items()), decode=parse, op="curador")
 
 
 def title_from_url(url: str) -> str:
@@ -238,19 +224,10 @@ def detect_verdict(text: str) -> str:
 
 def load_history(curator_id: str) -> dict:
     path = f"history_{curator_id}.json"
-    if not os.path.exists(path):
-        return {}
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, dict) or any(not isinstance(v, dict) for v in data.values()):
+    data = nio.load(path, dict, mandatory=Path(f"feed_{curator_id}.xml").exists())
+    if any(not isinstance(v, dict) or not v.get("content_hash") or not v.get("guid") for v in data.values()):
         raise HistorialInvalido()
     return data
-
-
-def save_history(curator_id: str, history: dict) -> None:
-    path = f"history_{curator_id}.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(history, f, ensure_ascii=False, indent=2)
 
 
 def parse_recommendations(curator_id: str, html_fragment: str, history: dict) -> list[dict]:
@@ -370,37 +347,47 @@ def main(run) -> None:
 
     for number, cid in enumerate(curator_ids, 1):
         scope = f"curador-{number}"
-        writing = False
         with run.isolate(scope, "historial"):
+            if not cid.isascii() or not cid.isdigit():
+                raise ValueError()
             history = load_history(cid)
+            xml = Path(f"feed_{cid}.xml")
+            prev = xml.read_text(encoding="utf-8") if xml.exists() else None
+            count = len(ET.fromstring(prev).findall("./channel/item")) if prev else 0
             run.step(scope, "descargar")
-            html_fragment = fetch_curator_html(cid, count=30, run=run)
-            run.step(scope, "generar")
-            items = parse_recommendations(cid, html_fragment, history)
-            if not run.dry:
-                writing = True
-                run.step(scope, "guardar_historial")
-                save_history(cid, history)
-                run.step(scope, "generar_xml")
-
+            html = fetch_curator_html(cid, count=30, run=run)
+            run.step(scope, "validar")
+            items = parse_recommendations(cid, html, history)
+            if (not items or len(items)*2 < count or
+                len({i["guid"] for i in items}) != len(items) or
+                any(not re.match(r"^https?://store\.steampowered\.com/(app|bundle|sub)/[0-9]+", i["link"])
+                    or not i["title"].strip() for i in items)):
+                raise ValueError()
             single_xml = build_rss_xml(
                 channel_title=f"Steam Curator {cid}",
                 channel_link=f"https://store.steampowered.com/curator/{cid}/",
                 channel_desc=f"Feed RSS individual para el mentor de Steam {cid}.",
                 items=items,
             )
+            if len(ET.fromstring(single_xml).findall("./channel/item")) != len(items):
+                raise ValueError()
             if run.dry:
                 run.preview += 1
                 continue
             run.step(scope, "guardar")
-            with open(f"feed_{cid}.xml", "w", encoding="utf-8") as f:
-                f.write(single_xml)
-            writing = False
+            nio.atomic(xml, single_xml)
+            try:
+                nio.save(f"history_{cid}.json", history)
+            except Exception:
+                try:
+                    if prev is None:
+                        xml.unlink()
+                    else:
+                        nio.atomic(xml, prev)
+                except Exception:
+                    run.block_commit = True
+                raise
             run.generated += 1
-        if writing:
-            # Un fallo durante la escritura deja el lote sin garantías para Git.
-            run.block_commit = True
-            print("Guardado incompleto. Se omite el commit del lote RSS.")
     if run.errors and not (run.generated or run.preview):
         run.block_commit = True
 
