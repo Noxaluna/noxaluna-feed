@@ -1,4 +1,9 @@
 from datetime import datetime, timezone
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from noxaluna_runtime import HistorialInvalido, monitored, required, warning
+
 import json
 import os
 import random
@@ -48,8 +53,7 @@ def cargar_lista_json(ruta):
                 datos = json.loads(contenido)
                 return datos if isinstance(datos, list) else []
         except Exception as e:
-            print(f"Aviso al leer {ruta}: {e}. Se iniciara lista vacia.")
-            return []
+            raise HistorialInvalido() from e
     return []
 
 
@@ -62,26 +66,20 @@ def guardar_lista_json(ruta, datos):
 
 
 def cargar_historial_agrupado(ruta):
-    if os.path.exists(ruta):
-        try:
-            with open(ruta, "r", encoding="utf-8") as f:
-                contenido = f.read().strip()
-                if not contenido:
-                    return {}
-                datos = json.loads(contenido)
-                if isinstance(datos, dict):
-                    resultado = {}
-                    for k, v in datos.items():
-                        if isinstance(v, list):
-                            resultado[str(k)] = [str(x) for x in v if x]
-                    return resultado
-                if isinstance(datos, list):
-                    limpios = [str(x) for x in datos if x]
-                    return {"Historial previo": limpios} if limpios else {}
-        except Exception as e:
-            print(f"Aviso al leer {ruta}: {e}. Se iniciara historial vacio.")
-            return {}
-    return {}
+    if not os.path.exists(ruta):
+        return {}
+    with open(ruta, "r", encoding="utf-8") as f:
+        datos = json.load(f)
+    if isinstance(datos, list):
+        datos = {"Historial previo": datos} if datos else {}
+    if not isinstance(datos, dict):
+        raise HistorialInvalido()
+    for values in datos.values():
+        if not isinstance(values, list) or any(
+            type(x) not in (str, int) or not str(x).strip() for x in values
+        ):
+            raise HistorialInvalido()
+    return {k: [str(x) for x in v] for k, v in datos.items()}
 
 
 def guardar_historial_agrupado(ruta, historial_dict, max_por_feed=600):
@@ -457,6 +455,7 @@ def url_imagen_accesible(url):
     url = url.strip()
     if not (url.startswith("http://") or url.startswith("https://")):
         return False
+    started = time.monotonic()
     try:
         resp = requests.head(
             url, headers=HEADERS_WEB, timeout=6, allow_redirects=True
@@ -478,7 +477,8 @@ def url_imagen_accesible(url):
             ).lower()
             rget.close()
             return ok
-    except Exception:
+    except Exception as exc:
+        warning("url_imagen_accesible", exc, started)
         return False
     return False
 
@@ -537,6 +537,7 @@ def extraer_posible_juego(titulo, descripcion_limpia):
 def buscar_imagen_en_steam(consulta_juego):
     if not consulta_juego:
         return None
+    started = time.monotonic()
     try:
         q = urllib.parse.quote(consulta_juego)
         url = (
@@ -560,14 +561,15 @@ def buscar_imagen_en_steam(consulta_juego):
             tiny = items[0].get("tiny_image")
             if tiny and url_imagen_accesible(tiny):
                 return tiny
-    except Exception:
-        pass
+    except Exception as exc:
+        warning("buscar_imagen_en_steam", exc, started)
     return None
 
 
 def buscar_og_image_en_url(url_objetivo):
     if not url_objetivo or not url_objetivo.startswith("http"):
         return None
+    started = time.monotonic()
     try:
         resp = requests.get(
             url_objetivo,
@@ -592,8 +594,8 @@ def buscar_og_image_en_url(url_objetivo):
             candidata = og_match.group(1).strip()
             if url_imagen_accesible(candidata):
                 return candidata
-    except Exception:
-        pass
+    except Exception as exc:
+        warning("buscar_og_image_en_url", exc, started)
     return None
 
 
@@ -736,13 +738,17 @@ def obtener_imagen(
     return img_defecto or None
 
 
-def main():
-    bot_token = os.environ["DISCORD_BOT_TOKEN"]
-    feeds = json.loads(os.environ["FEEDS_JSON"])
+@monitored
+def main(run):
+    bot_token = None if run.dry else required("DISCORD_BOT_TOKEN")
+    feeds = json.loads(required("FEEDS_JSON"))
+    if not isinstance(feeds, list) or not feeds:
+        raise ValueError()
     solo_semilla = (
         os.environ.get("SEMILLA_SIN_ENVIAR", "false").lower() == "true"
     )
 
+    run.step("publicador", "historial")
     historial_por_feed = cargar_historial_agrupado(HISTORIAL_FILE)
     historial_previo_global = historial_por_feed.get("Historial previo", [])
     log_envios = cargar_lista_json(LOG_FILE)
@@ -759,162 +765,183 @@ def main():
         "Content-Type": "application/json",
     }
 
-    for feed_cfg in feeds:
-        nombre_feed_actual = str(
-            feed_cfg.get("nombre") or "Feed sin nombre"
-        ).strip()
+    for index, feed_cfg in enumerate(feeds, 1):
+        scope = f"feed-{index}"
+        with run.isolate(scope, "configurar"):
+            nombre_feed_actual = str(
+                feed_cfg.get("nombre") or "Feed sin nombre"
+            ).strip()
 
-        if not feed_cfg.get("activo", True):
-            print(f"Feed desactivado (activo=false): {nombre_feed_actual}")
-            continue
-
-        lista_historial_feed = historial_por_feed.setdefault(
-            nombre_feed_actual, []
-        )
-        historial_set_feed = construir_set_feed(
-            lista_historial_feed, historial_previo_global
-        )
-
-        parsed = feedparser.parse(feed_cfg["rss_url"])
-        if not parsed.entries:
-            print(f"Sin entradas en el feed: {nombre_feed_actual}")
-            continue
-
-        entradas_nuevas = []
-        for e in reversed(parsed.entries[:8]):
-            bloque_previo = " ".join([
-                e.get("summary", ""),
-                e.get("description", ""),
-                " ".join(c.get("value", "") for c in e.get("content", [])),
-            ])
-            claves_eq = obtener_claves_equivalentes(e, bloque_previo)
-            clave_principal = obtener_clave_principal(e, bloque_previo)
-            if clave_principal and not ya_registrado(
-                claves_eq, historial_set_feed
-            ):
-                entradas_nuevas.append((e, clave_principal, claves_eq))
-                for c in claves_eq:
-                    historial_set_feed.add(c)
-
-        if not entradas_nuevas:
-            print(f"Sin novedades en {nombre_feed_actual}.")
-            continue
-
-        for entry, clave_principal, claves_eq in entradas_nuevas:
-            uid = entry.get("id") or entry.get("link") or clave_principal
-
-            if solo_semilla:
-                if clave_principal not in lista_historial_feed:
-                    lista_historial_feed.append(clave_principal)
-                for c in claves_eq:
-                    historial_set_feed.add(c)
-                cambios_historial = True
-                print(
-                    f"[SEMILLA][{nombre_feed_actual}] Registrado sin enviar: {clave_principal}"
-                )
+            if not feed_cfg.get("activo", True):
+                run.log(result="inactivo")
                 continue
 
-            bloque_raw = " ".join([
-                entry.get("summary", ""),
-                entry.get("description", ""),
-                " ".join(c.get("value", "") for c in entry.get("content", [])),
-            ])
-
-            enlace = extraer_enlace_juego(entry, bloque_raw)
-            url_resena = extraer_enlace_resena(entry, bloque_raw, enlace)
-            incluir_leer_resena = bool(
-                feed_cfg.get("incluir_leer_resena", False)
+            lista_historial_feed = historial_por_feed.setdefault(
+                nombre_feed_actual, []
             )
-            titulo = extraer_titulo_limpio(entry.get("title"), enlace)
-            resumen = limpiar_html(
-                bloque_raw,
-                url_resena=url_resena,
-                incluir_leer_resena=incluir_leer_resena,
-                etiqueta_enlace=feed_cfg.get("etiqueta_enlace") or "Juego Hispano",
-                frase_previa=feed_cfg.get("frase_enlace") or "Leer reseña completa en",
+            historial_set_feed = construir_set_feed(
+                lista_historial_feed, historial_previo_global
             )
-            imagen = obtener_imagen(
-                entry,
-                enlace,
-                feed_cfg,
-                rotacion_state,
-                cambios_rotacion,
-                titulo_limpio=titulo,
-                resumen_limpio=resumen,
-            )
-            autor = obtener_autor(entry, feed_cfg, bloque_raw)
-            fecha_texto = obtener_fecha_texto(entry)
-            base_pie = str(
-                feed_cfg.get("pie_pagina") or "Publicado en Juego Hispano"
-            ).strip()
-            pie_texto = f"{base_pie} • {fecha_texto}"[:2048]
-            color_embed = parsear_color(
-                feed_cfg.get("color"), defecto=7225568
-            )
-            pie_icono = (
-                feed_cfg.get("pie_icono") or "https://i.imgur.com/2osEkLR.png"
-            ).strip()
 
-            footer_obj = {"text": pie_texto}
-            if pie_icono:
-                footer_obj["icon_url"] = pie_icono
+            run.step(scope, "leer_rss")
+            parsed = feedparser.parse(feed_cfg["rss_url"])
+            status = getattr(parsed, "status", None)
+            if isinstance(status, int) and status >= 400:
+                run.errors += 1
+                run.log(http=status, result="error_http")
+                continue
+            if getattr(parsed, "bozo", False):
+                run.log(getattr(parsed, "bozo_exception", None) or ValueError(), http=status)
+                if not parsed.entries:
+                    run.errors += 1
+                    continue
+            if not parsed.entries:
+                run.log(result="vacio", http=status)
+                continue
 
-            embed = {
-                "title": titulo,
-                "url": enlace,
-                "description": resumen,
-                "color": color_embed,
-                "footer": footer_obj,
-            }
-            if autor:
-                embed["author"] = {"name": autor}
-            if imagen:
-                embed["image"] = {"url": imagen}
+            entradas_nuevas = []
+            for e in reversed(parsed.entries[:8]):
+                bloque_previo = " ".join([
+                    e.get("summary", ""),
+                    e.get("description", ""),
+                    " ".join(c.get("value", "") for c in e.get("content", [])),
+                ])
+                claves_eq = obtener_claves_equivalentes(e, bloque_previo)
+                clave_principal = obtener_clave_principal(e, bloque_previo)
+                if clave_principal and not ya_registrado(
+                    claves_eq, historial_set_feed
+                ):
+                    entradas_nuevas.append((e, clave_principal, claves_eq))
+                    for c in claves_eq:
+                        historial_set_feed.add(c)
 
-            payload = {
-                "content": feed_cfg.get("mencion", ""),
-                "embeds": [embed],
-            }
+            if not entradas_nuevas:
+                run.log(result="sin_novedades")
+                continue
 
-            time.sleep(2)
-            url_api = (
-                f"https://discord.com/api/v10/channels/"
-                f"{feed_cfg['channel_id']}/messages"
-            )
-            resp = requests.post(
-                url_api, headers=headers, json=payload, timeout=15
-            )
-            if resp.status_code in (200, 204):
-                if clave_principal not in lista_historial_feed:
-                    lista_historial_feed.append(clave_principal)
-                for c in claves_eq:
-                    historial_set_feed.add(c)
-                cambios_historial = True
+            for entry, clave_principal, claves_eq in entradas_nuevas:
+                uid = entry.get("id") or entry.get("link") or clave_principal
 
-                registro_envio = {
-                    "fecha_envio_utc": datetime.now(timezone.utc).isoformat(),
-                    "feed": nombre_feed_actual,
-                    "channel_id": str(feed_cfg.get("channel_id", "")),
-                    "titulo": titulo,
-                    "enlace": enlace,
-                    "uid": uid,
-                }
-                log_envios.append(registro_envio)
-                cambios_log = True
+                run.step(scope, "preparar")
+                if solo_semilla and not run.dry:
+                    if clave_principal not in lista_historial_feed:
+                        lista_historial_feed.append(clave_principal)
+                    for c in claves_eq:
+                        historial_set_feed.add(c)
+                    cambios_historial = True
+                    run.seed += 1
+                    run.log(result="semilla")
+                    continue
 
-                ruta_individual = ruta_log_feed(nombre_feed_actual)
-                if ruta_individual not in logs_por_feed:
-                    logs_por_feed[ruta_individual] = cargar_lista_json(
-                        ruta_individual
-                    )
-                logs_por_feed[ruta_individual].append(registro_envio)
-                feeds_con_log_nuevo.add(ruta_individual)
-                print(f"[{nombre_feed_actual}] Publicado: {titulo}")
-            else:
-                print(
-                    f"[{nombre_feed_actual}] Error al publicar ({resp.status_code}): {resp.text}"
+                bloque_raw = " ".join([
+                    entry.get("summary", ""),
+                    entry.get("description", ""),
+                    " ".join(c.get("value", "") for c in entry.get("content", [])),
+                ])
+
+                enlace = extraer_enlace_juego(entry, bloque_raw)
+                url_resena = extraer_enlace_resena(entry, bloque_raw, enlace)
+                incluir_leer_resena = bool(
+                    feed_cfg.get("incluir_leer_resena", False)
                 )
+                titulo = extraer_titulo_limpio(entry.get("title"), enlace)
+                resumen = limpiar_html(
+                    bloque_raw,
+                    url_resena=url_resena,
+                    incluir_leer_resena=incluir_leer_resena,
+                    etiqueta_enlace=feed_cfg.get("etiqueta_enlace") or "Juego Hispano",
+                    frase_previa=feed_cfg.get("frase_enlace") or "Leer reseña completa en",
+                )
+                imagen = obtener_imagen(
+                    entry,
+                    enlace,
+                    feed_cfg,
+                    rotacion_state,
+                    cambios_rotacion,
+                    titulo_limpio=titulo,
+                    resumen_limpio=resumen,
+                )
+                autor = obtener_autor(entry, feed_cfg, bloque_raw)
+                fecha_texto = obtener_fecha_texto(entry)
+                base_pie = str(
+                    feed_cfg.get("pie_pagina") or "Publicado en Juego Hispano"
+                ).strip()
+                pie_texto = f"{base_pie} • {fecha_texto}"[:2048]
+                color_embed = parsear_color(
+                    feed_cfg.get("color"), defecto=7225568
+                )
+                pie_icono = (
+                    feed_cfg.get("pie_icono") or "https://i.imgur.com/2osEkLR.png"
+                ).strip()
 
+                footer_obj = {"text": pie_texto}
+                if pie_icono:
+                    footer_obj["icon_url"] = pie_icono
+
+                embed = {
+                    "title": titulo,
+                    "url": enlace,
+                    "description": resumen,
+                    "color": color_embed,
+                    "footer": footer_obj,
+                }
+                if autor:
+                    embed["author"] = {"name": autor}
+                if imagen:
+                    embed["image"] = {"url": imagen}
+
+                payload = {
+                    "content": feed_cfg.get("mencion", ""),
+                    "embeds": [embed],
+                }
+
+                run.step(scope, "discord")
+                if run.dry:
+                    run.preview += 1
+                    run.log(result="simulado")
+                    continue
+                time.sleep(2)
+                url_api = (
+                    f"https://discord.com/api/v10/channels/"
+                    f"{feed_cfg['channel_id']}/messages"
+                )
+                resp = requests.post(
+                    url_api, headers=headers, json=payload, timeout=15
+                )
+                if resp.status_code in (200, 204):
+                    if clave_principal not in lista_historial_feed:
+                        lista_historial_feed.append(clave_principal)
+                    for c in claves_eq:
+                        historial_set_feed.add(c)
+                    cambios_historial = True
+
+                    registro_envio = {
+                        "fecha_envio_utc": datetime.now(timezone.utc).isoformat(),
+                        "feed": nombre_feed_actual,
+                        "channel_id": str(feed_cfg.get("channel_id", "")),
+                        "titulo": titulo,
+                        "enlace": enlace,
+                        "uid": uid,
+                    }
+                    log_envios.append(registro_envio)
+                    cambios_log = True
+
+                    ruta_individual = ruta_log_feed(nombre_feed_actual)
+                    if ruta_individual not in logs_por_feed:
+                        logs_por_feed[ruta_individual] = cargar_lista_json(
+                            ruta_individual
+                        )
+                    logs_por_feed[ruta_individual].append(registro_envio)
+                    feeds_con_log_nuevo.add(ruta_individual)
+                    run.sent += 1
+                    run.log(http=resp.status_code)
+                else:
+                    run.errors += 1
+                    run.log(http=resp.status_code, result="error_http")
+
+    if run.dry:
+        return
+    run.step("publicador", "guardar")
     if cambios_historial:
         guardar_historial_agrupado(HISTORIAL_FILE, historial_por_feed)
     if cambios_log:
@@ -928,4 +955,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

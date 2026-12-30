@@ -1,9 +1,13 @@
 import email.utils
 import hashlib
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from noxaluna_runtime import HistorialInvalido, monitored, required
+
 import json
 import os
 import re
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -12,7 +16,7 @@ from xml.sax.saxutils import escape
 from bs4 import BeautifulSoup
 
 
-def fetch_curator_html(curator_id: str, count: int = 30) -> str:
+def fetch_curator_html(curator_id: str, count: int = 30, run=None) -> str:
     url = (
         f"https://store.steampowered.com/curator/{curator_id}/"
         f"ajaxgetcuratorrecommendations/render/?query=&start=0&count={count}"
@@ -32,6 +36,7 @@ def fetch_curator_html(curator_id: str, count: int = 30) -> str:
     for attempt, delay in enumerate((0, 2, 5), start=1):
         if delay:
             time.sleep(delay)
+        started = time.monotonic()
         try:
             with urllib.request.urlopen(req, timeout=25) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
@@ -46,13 +51,9 @@ def fetch_curator_html(curator_id: str, count: int = 30) -> str:
         except (urllib.error.URLError, TimeoutError, ValueError) as exc:
             # ValueError cubre JSON inválido y results_html vacío.
             last_error = exc
-        print(
-            f"Intento {attempt}/3 falló para curator {curator_id}: {last_error}",
-            file=sys.stderr,
-        )
-    raise RuntimeError(
-        f"No se pudo obtener el curator {curator_id} tras 3 intentos"
-    ) from last_error
+        if run:
+            run.log(last_error, attempt=attempt, since=started)
+    raise last_error
 
 
 def title_from_url(url: str) -> str:
@@ -239,12 +240,11 @@ def load_history(curator_id: str) -> dict:
     path = f"history_{curator_id}.json"
     if not os.path.exists(path):
         return {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or any(not isinstance(v, dict) for v in data.values()):
+        raise HistorialInvalido()
+    return data
 
 
 def save_history(curator_id: str, history: dict) -> None:
@@ -361,19 +361,27 @@ def build_rss_xml(
 """
 
 
-def main() -> None:
-    raw_ids = os.environ.get("CURATOR_IDS", "").strip()
+@monitored
+def main(run) -> None:
+    raw_ids = required("CURATOR_IDS")
     curator_ids = [cid.strip() for cid in raw_ids.split(",") if cid.strip()]
     if not curator_ids:
         raise RuntimeError("La variable de entorno CURATOR_IDS está vacía.")
 
-    failures: list[str] = []
-    for cid in curator_ids:
-        try:
+    for number, cid in enumerate(curator_ids, 1):
+        scope = f"curador-{number}"
+        writing = False
+        with run.isolate(scope, "historial"):
             history = load_history(cid)
-            html_fragment = fetch_curator_html(cid, count=30)
+            run.step(scope, "descargar")
+            html_fragment = fetch_curator_html(cid, count=30, run=run)
+            run.step(scope, "generar")
             items = parse_recommendations(cid, html_fragment, history)
-            save_history(cid, history)
+            if not run.dry:
+                writing = True
+                run.step(scope, "guardar_historial")
+                save_history(cid, history)
+                run.step(scope, "generar_xml")
 
             single_xml = build_rss_xml(
                 channel_title=f"Steam Curator {cid}",
@@ -381,23 +389,21 @@ def main() -> None:
                 channel_desc=f"Feed RSS individual para el mentor de Steam {cid}.",
                 items=items,
             )
+            if run.dry:
+                run.preview += 1
+                continue
+            run.step(scope, "guardar")
             with open(f"feed_{cid}.xml", "w", encoding="utf-8") as f:
                 f.write(single_xml)
-        except Exception as exc:
-            failures.append(cid)
-            print(f"Curator {cid} omitido en esta corrida: {exc}", file=sys.stderr)
-
-    if len(failures) == len(curator_ids):
-        raise RuntimeError(
-            "Fallaron todos los curators: " + ", ".join(failures)
-        )
-    if failures:
-        print(
-            "Aviso: se actualizaron los demás feeds; fallaron: "
-            + ", ".join(failures),
-            file=sys.stderr,
-        )
+            writing = False
+            run.generated += 1
+        if writing:
+            # Un fallo durante la escritura deja el lote sin garantías para Git.
+            run.block_commit = True
+            print("Guardado incompleto. Se omite el commit del lote RSS.")
+    if run.errors and not (run.generated or run.preview):
+        run.block_commit = True
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

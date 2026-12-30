@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Noxaluna Bot: Steam -> Discord (prueba en seco por defecto).
-Lee ofertas destacadas de Steam (MX, español) y arma embeds de Discord.
-Sin webhook configurado solo imprime los embeds que enviaría."""
+"""Steam a Discord. DRY_RUN=true para simular sin publicar."""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from noxaluna_runtime import HistorialInvalido, monitored, required, warning
+import time
+
 import json, os, urllib.request
 from datetime import datetime, timezone
 
 CC = os.environ.get("STEAM_CC", "mx")
 LANG = os.environ.get("STEAM_LANG", "spanish")
 MIN_DISCOUNT = int(os.environ.get("MIN_DISCOUNT", "50"))
-TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
+
 HILOS = {
     "ofertas": "1583580910383792252",
     "gratis": "1583581052276842669",
@@ -42,10 +46,12 @@ def ofertas():
     return out
 
 def detalles(appid):
+    started = time.monotonic()
     try:
         d = fetch(f"https://store.steampowered.com/api/appdetails?appids={appid}&cc={CC}&l={LANG}")
         return d.get(str(appid), {}).get("data", {})
-    except Exception:
+    except Exception as exc:
+        warning("appdetails", exc, started)
         return {}
 
 def gratis():
@@ -114,6 +120,7 @@ def imagen_evento(n):
         return None
     import datetime
     for anio in (datetime.date.today().year, datetime.date.today().year - 1):
+        started = time.monotonic()
         try:
             req = urllib.request.Request(f"https://store.steampowered.com/sale/{temporada}{anio}",
                                          headers={"User-Agent": "Mozilla/5.0"})
@@ -121,8 +128,8 @@ def imagen_evento(n):
             m = re.search(r'property="og:image" content="([^"]+)"', html)
             if m:
                 return m.group(1)
-        except Exception:
-            pass
+        except Exception as exc:
+            warning("imagen_evento", exc, started)
     return None
 
 def embed_evento(n):
@@ -142,12 +149,14 @@ def embed_evento(n):
 def _responde(url):
     import time as _t
     for intento in range(2):
+        started = time.monotonic()
         try:
             t0 = _t.time()
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             ok = urllib.request.urlopen(req, timeout=20).status in (200, 301, 302)
             return ok, round(_t.time() - t0, 1)
-        except Exception:
+        except Exception as exc:
+            warning("sonda", exc, started, intento + 1)
             if intento == 0:
                 _t.sleep(5)
     return False, None
@@ -164,6 +173,7 @@ def estado_steam():
         ok, seg = _responde(url)
         resultado[nombre] = ok and (seg is None or seg < 5)
     # Servidores de conexion (CM) por centro de datos
+    started = time.monotonic()
     try:
         import socket
         d = fetch("https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets")
@@ -174,91 +184,103 @@ def estado_steam():
             host, puerto = endpoint.rsplit(":", 1)
             ok = False
             for intento in range(2):
+                started = time.monotonic()
                 try:
                     with socket.create_connection((host, int(puerto)), timeout=10):
                         ok = True
                     break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    warning("servidores", exc, started, intento + 1)
             resultado[f"Conexion {dc}"] = ok
-    except Exception:
-        pass
+    except Exception as exc:
+        warning("servidores", exc, started)
     return resultado
 
-def main():
-    try:
-        historial = json.load(open("historial.json"))
-    except Exception:
-        historial = []
+@monitored
+def main(run):
+    token = None if run.dry else required("DISCORD_BOT_TOKEN")
+    run.step("steam", "historial")
+    path = Path("historial.json")
+    historial = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    if not isinstance(historial, list) or not all(
+        isinstance(h, dict) and isinstance(h.get("clave"), str) and h["clave"].strip()
+        for h in historial
+    ):
+        raise HistorialInvalido()
     vistos = {h["clave"] for h in historial}
     nuevas = []
-    for i in ofertas():
-        clave = f"oferta:{i['id']}:{i['discount_percent']}:{i.get('discount_expiration')}"
-        if clave not in vistos:
-            nuevas.append((clave, i))
-    embeds = [embed(i) for _, i in nuevas]
-    estado = estado_steam()
-    principales = {k: v for k, v in estado.items() if not k.startswith("Conexion ")}
-    caidos_ahora = sorted(k for k, v in principales.items() if not v)
-    estado_clave = "estado:" + (",".join(caidos_ahora) if caidos_ahora else "ok")
-    ultimo_estado = next((h["clave"] for h in reversed(historial) if h["clave"].startswith("estado:")), None)
-    # Solo avisar al caer, y al recuperarse una sola vez tras una caida avisada
-    cambio_estado = ultimo_estado is not None and estado_clave != ultimo_estado and (bool(caidos_ahora) or ultimo_estado != "estado:ok")
-    eventos_nuevos = [(f"evento:{n['gid']}", n) for n in eventos() if f"evento:{n['gid']}" not in vistos]
+    lote = []
+    with run.isolate("ofertas", "preparar"):
+        for i in ofertas():
+            clave = f"oferta:{i['id']}:{i['discount_percent']}:{i.get('discount_expiration')}"
+            if clave not in vistos:
+                nuevas.append((clave, i))
+        preparados = [embed(i) for _, i in nuevas]
+        lote = list(zip(nuevas, preparados))
+    estado_clave = None
+    cambio_estado = False
+    with run.isolate("estado", "consultar"):
+        estado = estado_steam()
+        principales = {k: v for k, v in estado.items() if not k.startswith("Conexion ")}
+        caidos_ahora = sorted(k for k, v in principales.items() if not v)
+        estado_clave = "estado:" + (",".join(caidos_ahora) if caidos_ahora else "ok")
+        ultimo_estado = next((h["clave"] for h in reversed(historial) if h["clave"].startswith("estado:")), None)
+        # Solo avisar al caer, y al recuperarse una sola vez tras una caida avisada
+        cambio_estado = ultimo_estado is not None and estado_clave != ultimo_estado and (bool(caidos_ahora) or ultimo_estado != "estado:ok")
+    eventos_nuevos = []
+    with run.isolate("eventos", "consultar"):
+        eventos_nuevos = [(f"evento:{n['gid']}", n) for n in eventos() if f"evento:{n['gid']}" not in vistos]
     gratis_nuevos = []
-    for i in gratis():
-        clave = f"gratis:{i['id']}"
-        if clave not in vistos:
-            gratis_nuevos.append((clave, i))
-    if not TOKEN:
-        print(json.dumps({"ofertas": embeds, "gratis": [embed(i) for _, i in gratis_nuevos]}, ensure_ascii=False, indent=2))
-        print(f"\n[prueba en seco] {len(embeds)} ofertas, {len(gratis_nuevos)} gratis, {len(eventos_nuevos)} eventos, nada publicado")
-        return
-    for e in embeds:
-        body = json.dumps({**mencion("ofertas"), "embeds": [e]}).encode()
+    with run.isolate("gratis", "consultar"):
+        for i in gratis():
+            clave = f"gratis:{i['id']}"
+            if clave not in vistos:
+                gratis_nuevos.append((clave, i))
+    def enviar(seccion, e):
+        run.step(seccion, "discord")
+        body = json.dumps({**mencion(seccion), "embeds": [e]}).encode()
+        if run.dry:
+            run.preview += 1
+            run.log(result="simulado")
+            return
         req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{CHANNEL}/messages",
+            f"https://discord.com/api/v10/channels/{HILOS[seccion]}/messages",
             data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bot {TOKEN}",
+            headers={"Content-Type": "application/json", "Authorization": f"Bot {token}",
                      "User-Agent": "NoxalunaBot/1.0"})
-        urllib.request.urlopen(req, timeout=30).read()
+        with urllib.request.urlopen(req, timeout=30) as response:
+            response.read()
+            run.sent += 1
+            run.log(http=response.status)
+
+    for (clave, i), e in lote:
+        with run.isolate("ofertas", "preparar_envio"):
+            enviar("ofertas", e)
+            historial.append({"clave": clave, "juego": i["name"]})
     for clave, i in gratis_nuevos:
-        body = json.dumps({**mencion("gratis"), "embeds": [embed(i, "Gratis para conservar")]}).encode()
-        req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{HILOS['gratis']}/messages",
-            data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bot {TOKEN}",
-                     "User-Agent": "NoxalunaBot/1.0"})
-        urllib.request.urlopen(req, timeout=30).read()
+        with run.isolate("gratis", "preparar_envio"):
+            enviar("gratis", embed(i, "Gratis para conservar"))
+            historial.append({"clave": clave, "juego": i["name"]})
     for clave, n in eventos_nuevos:
-        body = json.dumps({**mencion("eventos"), "embeds": [embed_evento(n)]}).encode()
-        req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{HILOS['eventos']}/messages",
-            data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bot {TOKEN}",
-                     "User-Agent": "NoxalunaBot/1.0"})
-        urllib.request.urlopen(req, timeout=30).read()
-    for clave, i in nuevas + gratis_nuevos:
-        historial.append({"clave": clave, "juego": i["name"]})
-    for clave, n in eventos_nuevos:
-        historial.append({"clave": clave, "juego": n["title"]})
+        with run.isolate("eventos", "preparar_envio"):
+            enviar("eventos", embed_evento(n))
+            historial.append({"clave": clave, "juego": n["title"]})
     if cambio_estado:
         caidos = caidos_ahora
         titulo = "Steam presenta fallas" if caidos else "Steam volvió a la normalidad"
         desc = ("Servicios con problemas: " + ", ".join(caidos)) if caidos else "Todos los servicios responden correctamente."
         e = {"author": {"name": "Juego Hispano · Estado de Steam"}, "title": titulo,
              "description": desc, "color": 0xE63946 if caidos else 0x2A9D8F}
-        body = json.dumps({**mencion("estado"), "embeds": [e]}).encode()
-        req = urllib.request.Request(
-            f"https://discord.com/api/v10/channels/{HILOS['estado']}/messages",
-            data=body, method="POST",
-            headers={"Content-Type": "application/json", "Authorization": f"Bot {TOKEN}",
-                     "User-Agent": "NoxalunaBot/1.0"})
-        urllib.request.urlopen(req, timeout=30).read()
-    if estado_clave != ultimo_estado:
+        with run.isolate("estado", "preparar_envio"):
+            enviar("estado", e)
+            historial.append({"clave": estado_clave, "juego": "Estado de Steam"})
+    elif estado_clave and estado_clave != ultimo_estado:
         historial.append({"clave": estado_clave, "juego": "Estado de Steam"})
-    json.dump(historial, open("historial.json", "w"), ensure_ascii=False, indent=2)
-    print(f"publicados {len(embeds)}")
+    if not run.dry:
+        run.step("steam", "guardar")
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(historial, f, ensure_ascii=False, indent=2)
+
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
